@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -66,7 +66,7 @@ test('delayed removal cannot erase the replacement profile reference', async () 
 test('the age sweep protects a profile owned by another live host', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
   try {
-    await writeFile(join(dir, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: process.pid, browserPid: process.pid }))
+    await writeFile(join(dir, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: process.pid, browserPid: process.pid, browserPidSource: 'cdp' }))
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
     await utimes(dir, old, old)
     await gcStaleProfiles()
@@ -311,7 +311,7 @@ test('pool failures are recorded per pilot instead of accumulating', async () =>
 test('stale sweep preserves a recorded live browser even when its host is gone', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
   try {
-    await writeFile(join(dir, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: process.pid }))
+    await writeFile(join(dir, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: process.pid, browserPidSource: 'cdp' }))
     const old = new Date(Date.now() - 26 * 60 * 60 * 1000)
     await utimes(dir, old, old)
     await gcStaleProfiles()
@@ -355,5 +355,240 @@ test('a stuck profile blocks the next launch instead of being overwritten', asyn
   } finally {
     await pilot.stop().catch(() => {})
     await rm(old, { recursive: true, force: true })
+  }
+})
+test('an exited launcher does not abort DevTools discovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-launcher-'))
+  const pilot = new Pilot()
+  const child = { pid: 0, exitCode: 0, signalCode: null }
+  setTimeout(() => { void writeFile(join(dir, 'DevToolsActivePort'), '12345\n/devtools/browser/ABCDEF\n') }, 120)
+  try {
+    const endpoint = await pilot.waitForDevTools(dir, child)
+    assert.deepEqual(endpoint, { port: 12345, path: '/devtools/browser/ABCDEF' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('an exited launcher does not abort version discovery', async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:' + server.address().port + '/devtools/browser/ABCDEF' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  try {
+    const version = await pilot.waitForVersion(server.address().port, '/devtools/browser/ABCDEF', { exitCode: 0, signalCode: null })
+    assert.ok(version.webSocketDebuggerUrl.endsWith('/devtools/browser/ABCDEF'))
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
+test('stop refuses to close a browser that does not own the recorded endpoint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-foreign-endpoint-'))
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:' + server.address().port + '/devtools/browser/OTHER' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = server.address().port
+  pilot.devtools = { port: server.address().port, path: '/devtools/browser/OURS' }
+  try {
+    await assert.rejects(pilot.stop(), /different browser/)
+    assert.ok(existsSync(dir), 'unverifiable termination must keep the profile')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop refuses to report success while the owned endpoint still answers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-live-endpoint-'))
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:' + server.address().port + '/devtools/browser/OURS' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = server.address().port
+  pilot.devtools = { port: server.address().port, path: '/devtools/browser/OURS' }
+  try {
+    await assert.rejects(pilot.stop(), /could not be proven stopped/)
+    assert.ok(existsSync(dir), 'a live endpoint must keep the profile for a retry')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('stop treats an HTTP 503 endpoint as unverifiable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-503-endpoint-'))
+  const server = createServer((_req, res) => { res.writeHead(503); res.end('temporarily unavailable') })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = server.address().port
+  pilot.devtools = { port: server.address().port, path: '/devtools/browser/OURS' }
+  try {
+    await assert.rejects(pilot.stop(), /could not be verified/)
+    assert.ok(existsSync(dir), 'a live error endpoint must keep the profile')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop treats malformed DevTools JSON as unverifiable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-bad-json-endpoint-'))
+  const server = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('not-json') })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = server.address().port
+  pilot.devtools = { port: server.address().port, path: '/devtools/browser/OURS' }
+  try {
+    await assert.rejects(pilot.stop(), /could not be verified/)
+    assert.ok(existsSync(dir), 'a malformed endpoint must keep the profile')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop treats an endpoint timeout as unverifiable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-timeout-endpoint-'))
+  const server = createServer(() => {})
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = server.address().port
+  pilot.devtools = { port: server.address().port, path: '/devtools/browser/OURS' }
+  try {
+    await assert.rejects(pilot.stop(), /could not be verified/)
+    assert.ok(existsSync(dir), 'a timing-out endpoint must keep the profile')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop succeeds only once the recorded endpoint is gone', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-gone-endpoint-'))
+  const probe = createServer(() => {})
+  probe.listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const port = probe.address().port
+  probe.closeAllConnections()
+  await new Promise(resolve => probe.close(resolve))
+  const pilot = new Pilot()
+  pilot.profileDir = dir
+  pilot.port = port
+  pilot.devtools = { port, path: '/devtools/browser/OURS' }
+  try {
+    const result = await pilot.stop()
+    assert.equal(result.stopped, true)
+    assert.equal(result.profileRemoved, true)
+    assert.equal(existsSync(dir), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('only a CDP-proven browser pid makes a profile sweepable', async () => {
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000)
+  const doomed = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
+  const trusted = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
+  const legacy = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
+  try {
+    await writeFile(join(doomed, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646, browserPidSource: 'cdp' }))
+    await utimes(doomed, old, old)
+    await gcStaleProfiles()
+    assert.equal(existsSync(doomed), false, 'a CDP-proven dead browser pid is sweepable')
+
+    await writeFile(join(trusted, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646, browserPidSource: 'cdp' }))
+    const pilot = new Pilot()
+    pilot.profileDir = trusted
+    pilot.browserPid = 2147483646
+    pilot.browserPidSource = 'cdp'
+    await pilot.markBrowserUnknown(trusted)
+    const owner = JSON.parse(await readFile(join(trusted, '.dsh-pilot-owner.json'), 'utf8'))
+    assert.equal(owner.browserPid, 2147483646, 'a launcher exit must not downgrade a proven pid')
+    assert.equal(owner.browserPidSource, 'cdp')
+    await utimes(trusted, old, old)
+    await gcStaleProfiles()
+    assert.equal(existsSync(trusted), false, 'the proven marker keeps the sweep rule')
+
+    await writeFile(join(legacy, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646 }))
+    await utimes(legacy, old, old)
+    await gcStaleProfiles()
+    assert.equal(existsSync(legacy), true, 'a legacy marker without provenance is never auto-deleted')
+  } finally {
+    for (const dir of [doomed, trusted, legacy]) await rm(dir, { recursive: true, force: true })
+  }
+})
+test('ensure refuses to replace a session whose stop could not be verified', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-next-launch-'))
+  const server = createServer((_req, res) => { res.writeHead(503); res.end('temporarily unavailable') })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const pilot = new Pilot()
+  pilot.port = server.address().port
+  pilot.devtools = { port: pilot.port, path: '/devtools/browser/OURS' }
+  pilot.profileDir = dir
+  const identity = pilot.devtools
+  let spawned = false
+  pilot.spawnBrowser = () => { spawned = true; throw new Error('unexpected replacement spawn') }
+  try {
+    await assert.rejects(pilot.stopBrowser(), /could not be verified/)
+    await assert.rejects(pilot.ensure(), /could not be verified/)
+    assert.equal(spawned, false, 'a new launch must not start while the previous stop is unproven')
+    assert.equal(pilot.devtools, identity, 'the unverified identity must survive the next ensure')
+    assert.ok(existsSync(dir), 'the unverified profile must survive the next ensure')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('ensure may restart only after the previous endpoint is proven gone', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pilot-restart-'))
+  const probe = createServer(() => {})
+  probe.listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const port = probe.address().port
+  probe.closeAllConnections()
+  await new Promise(resolve => probe.close(resolve))
+  const pilot = new Pilot()
+  pilot.port = port
+  pilot.devtools = { port, path: '/devtools/browser/OURS' }
+  pilot.profileDir = dir
+  pilot.findEdge = () => process.execPath
+  let spawned = false
+  pilot.spawnBrowser = () => { spawned = true; throw new Error('spawn-stub-reached') }
+  try {
+    await assert.rejects(pilot.ensure(), /spawn-stub-reached/)
+    assert.equal(spawned, true, 'a proven-gone previous endpoint must allow the next launch to proceed')
+    assert.equal(existsSync(dir), false, 'the proven previous profile is released before the new launch')
+  } finally {
+    await pilot.stop().catch(() => {})
+    await rm(dir, { recursive: true, force: true })
   }
 })
