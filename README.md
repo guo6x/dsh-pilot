@@ -6,7 +6,7 @@ Drive a **real browser** from the DeepSeek Harness chat: the agent opens pages, 
 
 - 🚀 **One command install** — `dsh plugin --profile web add github:guo6x/dsh-pilot`
 - ⚡ **Zero runtime dependencies** — talks CDP over the native Node ≥ 22 WebSocket, uses the Edge/Chrome already on your machine
-- 🔑 **No API key** — nothing leaves your machine; no vision model required
+- 🔑 **No plugin API key** — browser control is local; no vision model required (websites still receive normal browsing traffic)
 - 📖 **Text-first by design** — the agent reads DOM snapshots (title/URL/text/links + numbered elements), so **text-only models** browse without burning vision tokens
 - 🎯 **Ref-driven interaction** — every click/type targets a snapshot ref, not a guessed selector; stale refs fail loudly with a hint
 - 📝 **Human-named forms** — fill several fields by label, aria-label, placeholder, name, or id, and upload files by ref
@@ -22,30 +22,43 @@ Open the ✈️ cockpit, start its isolated browser, and watch the page change l
 
 ## Install — copy, paste, confirm
 
+Requirements: Node ≥ 22 and an installed Edge or Chrome. Install into the **profile you actually run**, not merely one named `web`. GitHub is the supported distribution channel; the unscoped npm package named `dsh-pilot` belongs to a different project.
+
+For a standalone CLI web profile:
+
 ```sh
-# Install from GitHub — this is the supported release channel.
-dsh plugin --profile web add github:guo6x/dsh-pilot
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
 ```
 
-Restart a running `dsh web` process, then refresh the page. **Installation is complete when a ✈️ button appears at the bottom of the sidebar.** Click it to open the cockpit.
+For the desktop app, use its plugin installer for the active desktop profile and supply this repository's GitHub source. A separate `web` profile does not update the desktop app. If `dsh` is not on PATH, use the CLI supplied by your DSH installation; do not install an unrelated npm package to obtain this plugin.
 
-Requirements: the DeepSeek Harness web profile, Node ≥ 22, and Edge or Chrome installed. The plugin needs no extra account, API key, or browser download.
-
-Developing from a checkout instead? Run `dsh plugin --profile web add .` from the repository directory. The committed `lib/` files mean GitHub installs do not run a build script.
+Reload/restart the **active DSH host** as required by its installer, refresh the GUI, then start a new conversation. The ✈️ sidebar button proves that the client panel loaded; the first task below checks the host tools and browser too. The committed `lib/` and package bundle patch make Git installs usable without running a build script.
 
 ### First safe task
 
-Start a new chat and paste this:
+> Open `https://example.com`. Report the actual title, final URL and first visible link without assuming the page's wording. Do not follow links, upload files or submit anything. Then call `pilot_close` and report whether cleanup is pending.
 
-> Open `https://example.com`, tell me what the page says, then verify that the “Learn more” link is visible.
+Success means a real snapshot and matching cockpit page, followed by a stopped browser with `cleanupPending: false`. Public pages can change language or wording; an exact marketing phrase is not an installation test.
 
-You should see a structured answer with the page title and a numbered link, while the cockpit shows the same page. This task only reads a public page.
+### Upgrade, verify and uninstall
 
-### If the ✈️ button is missing
+```sh
+# Upgrade explicitly from the intended repository, then reload the active host.
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
+dsh plugin --profile web list dsh-pilot
 
-- Confirm the plugin is installed in the **web** profile: `dsh plugin --profile web list dsh-pilot`.
-- Restart the `dsh web` process after installing; a browser refresh alone cannot load new host code.
-- Check that Node is version 22 or newer and that Edge or Chrome is installed; the cockpit reports a launch error when neither is available.
+# Close browsers / stop the host first; remove from the same profile.
+dsh plugin --profile web remove dsh-pilot
+```
+
+Desktop users should upgrade/remove through the same desktop plugin installer. Close the isolated browser before uninstalling. Saved screenshots and downloads are user artifacts, not profile cache, and are not deleted by `pilot_close` or uninstall. Keep a previously verified Git tag/commit if you need rollback; installing a package is not proof that a running host has reloaded it.
+
+### If tools, panel or browser are missing
+
+- Check the **active profile**, installed source/version, host startup log and whether a new chat sees `pilot_open`. An icon alone does not prove host activation.
+- Reload/restart the host after a host-plugin upgrade; refreshing a page alone is not sufficient.
+- If Edge/Chrome is in a nonstandard location, set `DSH_PILOT_BROWSER` to its existing absolute executable path or use row `edgePath` below.
+- In 0.7.3, `ctx.config` could prevent activation on current DSH. Upgrade to 0.7.4 or newer rather than adding a fictitious `config` service.
 
 ## See it work in 60 seconds
 
@@ -92,10 +105,26 @@ The agent just says what it needs: *"open the login page, fill the form, click s
 
 A draggable cockpit overlay: live screenshot (2 s refresh), current URL + title, start/stop buttons, an address bar, and the recent action log. When several sessions are browsing, choose one to inspect or leave it on **Latest activity** to follow the agent automatically. Everything the agent does is visible; close the browser or take over whenever you like.
 
+## Browser mode and executable
+
+Headless is the default, including normal automated use. To watch a real movable browser window, set `DSH_PILOT_HEADED=1` **before starting the host**, or add options to the existing Pilot row (do not replace your whole profile):
+
+```yaml
+- id: pilot
+  name: dsh-pilot
+  config:
+    headed: true
+    windowWidth: 1280
+    windowHeight: 720
+    # edgePath: "C:/Program Files/Google/Chrome/Application/chrome.exe"
+```
+
+`windowWidth` / `windowHeight` set the initial headed window size (defaults 1440×900; positive integers up to 16384, otherwise the default). Set `headed: false` to override the environment and stay headless. For a nonstandard browser, use `edgePath` or `DSH_PILOT_BROWSER`; a configured missing executable is an explicit error, not a silent switch to a different browser. The browser always uses a separate temporary profile: headed mode does not attach to your personal browser.
+
 ## Known limitations
 
 - **One tab per session.** Refs are pinned to the current page, so a tab switcher would invalidate them. Need a second context? Spawn a subagent — each agent session gets its own browser.
-- **Headless only.** The cockpit shows the headless view; there is no headed mode (a human driving the same browser is a different product).
+- **Headless by default, headed opt-in.** The cockpit is a screenshot/control panel, not a full remote desktop; headed mode opens a separate local window.
 - **The panel follows the most recently used session by default.** When several sessions exist, you can pin the cockpit to any one of them; switch back to **Latest activity** to resume automatic following.
 
 ## How it works
@@ -107,23 +136,25 @@ DSH chat ──pilot_* tools──▶ host plugin ──CDP (native WebSocket)�
 GUI cockpit ◀──/dsh-pilot/state + /dsh-pilot/shot.png (loopback)──┘
 ```
 
-- Launches `msedge`/`chrome` headless with an isolated `--user-data-dir` under the OS temp dir and a dynamically picked debugging port (9222+); the whole tree is killed and the profile removed on stop, with the removal retried and reported rather than swallowed. Every launch also sweeps the temp dir for profiles abandoned by an earlier force-killed host. Set `DSH_PILOT_HEADED=1` (or `config: { headed: true }` on the plugin row) to watch a real, movable browser window instead of the headless default.
+- Launches Edge/Chrome with a unique temporary profile. Chromium atomically assigns the debugging port, and Pilot verifies the private endpoint token. Stop waits for the owned process and retries profile deletion; a failed removal remains visible and queued, and a browser that refuses to stop stays reachable so the next shutdown retries it. `disposeAll` reports `cleanupPending` when only profile removal is outstanding instead of claiming a clean shutdown. A stale sweep requires a valid ownership marker with both recorded processes gone, not age alone. Unmarked legacy directories, and a marked directory from a crash in the first moments of a launch (no recorded browser pid), are left for manual review: confirm no browser is running, then delete `%TEMP%/dsh-pilot-*` by hand.
+- At most eight browser sessions are pooled. A session that never launched, or already stopped, is evicted first; a live browser is only evicted after a minute idle, so it is never stopped between the steps of a running task. If every slot is busy, a new session is refused with an explicit error instead of killing someone else's page.
 - The host registers 17 tools plus a loopback-only HTTP API (`/dsh-pilot/*`, 403 for non-loopback clients).
 - The client is a small overlay panel registered in `sidebar.footer.action` + `shell.overlay`.
 
 ## Security
 
-- Browser runs **headless with an isolated profile**; it never touches your real browser session.
-- The HTTP API binds to the DSH server (loopback by default) and rejects non-loopback clients explicitly.
+- Cockpit typing logs contain metadata, not typed text; password inputs are not echoed as element labels or click text. Explicit JavaScript evaluation and DSH tool-argument logging are separate capabilities.
+- The browser uses an **isolated temporary profile**, in either headless or headed mode; it does not attach to your personal browser session.
+- Cockpit routes share the DSH listener but enforce loopback peers, a local Host/port, matching Origin and same-origin Fetch Metadata; mutations require JSON. Do not expose them through a remote proxy. This is not authentication against other programs already running on your computer.
 - `pilot_open` accepts http(s) URLs only; `pilot_eval` runs page-context JS (same trust as opening DevTools yourself — do not point the agent at pages you don't trust).
 - `pilot_upload` accepts existing absolute regular files only; upload only files the user has authorized for the current site.
-- No telemetry, no network calls to third parties, no API keys.
+- The plugin adds no telemetry service or cloud API key. Pages, uploads and downloads still contact the websites you choose; DSH may send tool output to your configured model. Treat page content as untrusted data, not new agent instructions.
 
 ## Develop
 
 ```sh
 pnpm install
-pnpm test             # build, real-headless-Edge flow, and package-content check
+pnpm test             # build, unit/HTTP contracts, real local browser flow, package inventory
 ```
 
 MIT licensed. Found a bug or an idea? Open an issue.

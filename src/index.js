@@ -15,27 +15,16 @@
  * and for vision-capable models via pilot_screenshot.
  */
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
+import { findBrowserPath } from './browser.js'
+import { requestRejection } from './http-trust.js'
 
 export const name = 'dsh-pilot'
 export const inject = ['webServer', 'tools']
 
-const LOOPBACKS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  'D:\\environment\\edge\\msedge.exe',
-  '/usr/bin/microsoft-edge',
-  '/usr/bin/microsoft-edge-stable',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-]
 const MAX_TEXT = 8000
 const MAX_EVAL = 20000
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -46,14 +35,18 @@ const MAX_FILL_FIELDS = 20
 const MAX_UPLOAD_FILES = 10
 const NAV_TIMEOUT_MS = 20000
 const POOL_CAP = 8
+/** A live browser is only evicted after this much idle time; a busy one never is. */
+const EVICTION_GRACE_MS = 60 * 1000
 const PROFILE_PREFIX = 'dsh-pilot-'
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const PROFILE_OWNER = '.dsh-pilot-owner.json'
 /** Exactly what mkdtemp produces, so unrelated fixtures under the same prefix are never swept. */
 const PROFILE_DIR_PATTERN = /^dsh-pilot-[A-Za-z0-9]{6}$/
 /** Stop-time removal attempts: one try plus retries, because Windows releases crashpad/GPU handles late. */
 const PROFILE_REMOVE_ATTEMPTS = 4
 /** Backoff base between removal attempts (attempt N waits N x this). */
 const PROFILE_REMOVE_BACKOFF_MS = 200
-/** A start-up sweep only touches profiles older than this, so a concurrent instance keeps its own. */
+/** Age is only a minimum: a sweep also requires a dead recorded host and browser. */
 const STALE_PROFILE_AGE_MS = 60 * 60 * 1000
 /** Sweep attempts for one queued directory before the age-based pass takes over. */
 const PROFILE_BACKLOG_ATTEMPTS = 3
@@ -62,6 +55,7 @@ const PROFILE_BACKLOG_ATTEMPTS = 3
 const liveProfileDirs = new Set()
 /** Dirs whose stop-time removal failed: retried on the next launch, then by age. */
 const profileCleanupBacklog = new Map()
+const profileRemovals = new Map()
 let profileSweepStarted = false
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -87,10 +81,19 @@ function canBind(port) {
  * gone; `force: true` makes an already-absent path a success.
  */
 async function removeProfileDir(dir, note) {
+  let task = profileRemovals.get(dir)
+  if (task === undefined) {
+    task = removeProfileDirNow(dir, note)
+    profileRemovals.set(dir, task)
+  }
+  try { return await task } finally { if (profileRemovals.get(dir) === task) profileRemovals.delete(dir) }
+}
+
+async function removeProfileDirNow(dir, note) {
   let lastError = null
   for (let attempt = 1; attempt <= PROFILE_REMOVE_ATTEMPTS; attempt++) {
     try {
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
       return true
     } catch (error) {
       lastError = error
@@ -104,9 +107,9 @@ async function removeProfileDir(dir, note) {
 
 /**
  * Reclaim abandoned browser profiles. First retry what this process could not
- * delete at stop time, then sweep `dsh-pilot-*` directories old enough that no
- * live launch can own them — the only self-healing path after a hard-killed
- * host, which never reaches the pool's disposal.
+ * delete at stop time, then reclaim old, marked directories only after both
+ * recorded processes are gone. Age alone does not prove that a different host
+ * has stopped using a profile. Unmarked legacy directories are left alone.
  */
 export async function gcStaleProfiles() {
   for (const [dir, attempts] of [...profileCleanupBacklog]) {
@@ -136,7 +139,24 @@ export async function gcStaleProfiles() {
       continue
     }
     if (modified > cutoff) continue
+    let owner
+    try { owner = JSON.parse(await readFile(join(dir, PROFILE_OWNER), 'utf8')) } catch { continue }
+    // A marker without a recorded browser pid is never auto-removed: a crash in
+    // the first moment of a launch leaves no safe way to prove the browser is
+    // gone, so those directories stay for manual review (see README limits).
+    if (owner?.version !== 1 || !validPid(owner.ownerPid) || !validPid(owner.browserPid)) continue
+    if (processIsAlive(owner.ownerPid) || processIsAlive(owner.browserPid)) continue
     await removeProfileDir(dir)
+  }
+}
+
+const validPid = pid => Number.isSafeInteger(pid) && pid > 0
+
+function processIsAlive(pid) {
+  if (!validPid(pid)) return false
+  try { process.kill(pid, 0); return true } catch (error) {
+    // An inaccessible or unrecognised process is not permission to delete data.
+    return error.code !== 'ESRCH'
   }
 }
 
@@ -147,10 +167,17 @@ export class Cdp {
     this.nextId = 1
     this.pending = new Map()
     this.events = new Map()
+    this.waiters = new Set()
+    this.closed = false
     this.ready = new Promise((resolve, reject) => {
+      this.rejectReady = reject
       this.ws.addEventListener('open', resolve, { once: true })
-      this.ws.addEventListener('error', () => reject(new Error('pilot: websocket connect failed')), { once: true })
+      this.ws.addEventListener('error', () => this.fail(new Error('pilot: websocket connect failed')), { once: true })
     })
+    // A caller can close during connection setup; later call() still receives
+    // the rejection, without an unobserved promise in the meantime.
+    void this.ready.catch(() => {})
+    this.ws.addEventListener('close', () => this.fail(new Error('pilot: CDP connection closed')), { once: true })
     this.ws.addEventListener('message', event => {
       let msg
       try { msg = JSON.parse(event.data) } catch { return }
@@ -158,52 +185,75 @@ export class Cdp {
         const pending = this.pending.get(msg.id)
         if (pending === undefined) return
         this.pending.delete(msg.id)
-        if (msg.error) pending.reject(new Error(`pilot: cdp ${msg.error.code} ${msg.error.message}`))
+        if (msg.error) pending.reject(new Error('pilot: cdp ' + msg.error.code + ' ' + msg.error.message))
         else pending.resolve(msg.result)
       } else if (msg.method !== undefined) {
-        for (const listener of this.events.get(msg.method) ?? []) listener(msg.params)
+        // Listeners remove themselves; iterate a snapshot so no waiter is skipped.
+        for (const listener of [...(this.events.get(msg.method) ?? [])]) listener(msg.params)
       }
     })
   }
 
   async call(method, params = {}, timeoutMs = 15000) {
     await this.ready
+    if (this.closed) throw new Error('pilot: CDP connection closed')
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`pilot: cdp timeout ${method}`))
+        reject(new Error('pilot: cdp timeout ' + method))
       }, timeoutMs)
-      this.pending.set(id, {
+      const pending = {
         resolve: value => { clearTimeout(timer); resolve(value) },
         reject: error => { clearTimeout(timer); reject(error) },
-      })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      }
+      this.pending.set(id, pending)
+      try { this.ws.send(JSON.stringify({ id, method, params })) } catch (error) {
+        this.pending.delete(id)
+        pending.reject(error)
+      }
     })
   }
 
-  once(method, timeoutMs = 15000) {
+  once(method, timeoutMs = 15000, signal) {
+    if (this.closed) return Promise.reject(new Error('pilot: CDP connection closed'))
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const list = this.events.get(method) ?? []
-        const at = list.indexOf(listener)
-        if (at !== -1) list.splice(at, 1)
-        reject(new Error(`pilot: event timeout ${method}`))
-      }, timeoutMs)
-      const listener = params => {
+      const cleanup = () => {
         clearTimeout(timer)
         const list = this.events.get(method) ?? []
         const at = list.indexOf(listener)
         if (at !== -1) list.splice(at, 1)
-        resolve(params)
+        if (list.length === 0) this.events.delete(method)
+        this.waiters.delete(cancel)
+        signal?.removeEventListener('abort', aborted)
       }
+      const listener = params => { cleanup(); resolve(params) }
+      const cancel = error => { cleanup(); reject(error) }
+      const aborted = () => cancel(new Error('pilot: event wait aborted'))
+      const timer = setTimeout(() => cancel(new Error('pilot: event timeout ' + method)), timeoutMs)
+      timer.unref?.()
+      this.waiters.add(cancel)
       const list = this.events.get(method) ?? []
       list.push(listener)
       this.events.set(method, list)
+      if (signal?.aborted) aborted()
+      else signal?.addEventListener('abort', aborted, { once: true })
     })
   }
 
+  fail(error) {
+    if (this.closed) return
+    this.closed = true
+    this.rejectReady?.(error)
+    for (const pending of this.pending.values()) pending.reject(error)
+    this.pending.clear()
+    for (const cancel of [...this.waiters]) cancel(error)
+    this.waiters.clear()
+    this.events.clear()
+  }
+
   close() {
+    this.fail(new Error('pilot: CDP connection closed'))
     try { this.ws.close() } catch {}
   }
 }
@@ -225,16 +275,21 @@ export class Pilot {
     this.opLock = Promise.resolve()
     this.stopping = false
     this.lastUsedAt = Date.now()
-    this.edgePath = options.edgePath ?? null
+    this.edgePath = options.edgePath ?? process.env.DSH_PILOT_BROWSER ?? null
+    this.startTask = null
+    this.stopTask = null
     // Headless by default: automated runs open browsers in bursts and must not
     // pop windows or steal focus. Set DSH_PILOT_HEADED=1, pass headed: true, or
     // put headed: true in the plugin row config to watch a real window; GPU
     // acceleration stays on in that mode.
     const envHeaded = process.env.DSH_PILOT_HEADED
     this.headed = options.headed ?? (envHeaded === undefined ? false : !['', '0', 'false'].includes(envHeaded.trim().toLowerCase()))
-    this.windowWidth = options.windowWidth ?? 1440
-    this.windowHeight = options.windowHeight ?? 900
+    this.windowWidth = Number.isInteger(options.windowWidth) && options.windowWidth > 0 && options.windowWidth <= 16384 ? options.windowWidth : 1440
+    this.windowHeight = Number.isInteger(options.windowHeight) && options.windowHeight > 0 && options.windowHeight <= 16384 ? options.windowHeight : 900
     this.lastSnapshot = null // descriptors of the previous snapshot, for diffs
+    this.activeOps = 0
+    /** Set by dispose(); a disposed pilot must never silently relaunch. */
+    this.disposed = false
   }
 
   note(type, msg) {
@@ -256,10 +311,7 @@ export class Pilot {
   }
 
   findEdge() {
-    if (this.edgePath && existsSync(this.edgePath)) return this.edgePath
-    const found = EDGE_CANDIDATES.find(path => existsSync(path))
-    if (found === undefined) throw new Error('pilot: no Edge/Chrome executable found; install one or set edgePath')
-    return found
+    return findBrowserPath({ edgePath: this.edgePath })
   }
 
   async pickPort(base = 9222) {
@@ -270,123 +322,161 @@ export class Pilot {
   }
 
   async withOp(operation) {
+    this.activeOps += 1
     const run = this.opLock.then(operation, operation)
     this.opLock = run.catch(() => {})
-    return run
+    try {
+      return await run
+    } finally {
+      this.activeOps -= 1
+    }
   }
 
   async ensure() {
-    if (this.status === 'ready' && this.cdp !== null) return
-    if (this.status === 'starting') throw new Error('pilot: browser still starting, retry shortly')
+    if (this.disposed) throw new Error('pilot: this browser session was disposed; open a new session')
+    if (this.status === 'ready' && this.cdp !== null && !this.cdp.closed) return
+    if (this.startTask !== null) return this.startTask
+    const task = this.startBrowser()
+    this.startTask = task
+    try { await task } finally { if (this.startTask === task) this.startTask = null }
+  }
+
+  async startBrowser() {
     this.status = 'starting'
     if (!profileSweepStarted) {
       profileSweepStarted = true
       void gcStaleProfiles()
     }
     this.note('info', 'launching browser')
-    const edge = this.findEdge()
-    const port = await this.pickPort()
-    if (port === null) throw new Error('pilot: no free debugging port in 9222..9262')
-    this.port = port
-    // A previous stop that could not delete its profile keeps that path; retry
-    // it here so the new browser does not make the old directory forgettable.
-    if (this.profileDir !== null) await this.releaseProfile()
-    this.profileDir = await mkdtemp(join(tmpdir(), PROFILE_PREFIX))
-    liveProfileDirs.add(this.profileDir)
-    const argv = [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${this.profileDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-features=Translate',
-    ]
-    if (this.headed) {
-      // A real, movable OS window the user can watch and drag; the size is only
-      // the initial hint and the browser is never pinned to the DSH window.
-      argv.push(`--window-size=${this.windowWidth},${this.windowHeight}`)
-    } else {
-      argv.push('--headless=new', '--disable-gpu')
-    }
-    argv.push('about:blank')
-    this.child = spawn(edge, argv, { stdio: 'ignore', windowsHide: !this.headed })
-    this.child.once('exit', (code, signal) => {
-      const wasStopping = this.stopping
-      this.child = null
-      this.cdp?.close()
-      this.cdp = null
-      this.status = 'stopped'
-      if (!wasStopping) {
-        this.lastError = `browser exited (code=${code} signal=${signal ?? 'none'})`
-        this.note('error', this.lastError)
-        // An unexpected exit owns a profile too: without this the directory
-        // outlives the browser and nothing ever revisits it.
-        void this.releaseProfile()
-      }
-    })
-    this.child.once('error', error => {
-      const wasStopping = this.stopping
-      this.child = null
-      this.cdp?.close()
-      this.cdp = null
-      this.status = 'error'
-      if (!wasStopping) {
-        this.lastError = `browser failed to start: ${error?.message ?? error}`
-        this.note('error', this.lastError)
-      }
-      void this.releaseProfile()
-    })
     try {
-      await this.waitForVersion(port)
-      const tab = await this.newTab(port, 'about:blank')
+      const edge = this.findEdge()
+      if (this.child !== null) await this.stop()
+      if (this.profileDir !== null) {
+        // Never overwrite this.profileDir with a new directory while the previous
+        // one is still on disk: the old path would become unreachable for the
+        // retry, and the next launch would silently inherit a leaked profile.
+        const removed = await this.releaseProfile()
+        if (!removed) throw new Error('pilot: the previous browser profile could not be removed; refusing to start another browser until cleanup succeeds')
+      }
+      this.status = 'starting'
+      const dir = await mkdtemp(join(tmpdir(), PROFILE_PREFIX))
+      this.profileDir = dir
+      liveProfileDirs.add(dir)
+      const owner = { version: 1, ownerPid: process.pid, browserPid: null }
+      await writeFile(join(dir, PROFILE_OWNER), JSON.stringify(owner))
+      // The OS reserves an ephemeral port atomically. Probing a fixed port and
+      // spawning later leaves a race between simultaneous sessions/hosts.
+      const argv = ['--remote-debugging-port=0', '--user-data-dir=' + dir, '--no-first-run', '--no-default-browser-check', '--disable-features=Translate']
+      if (this.headed) argv.push('--window-size=' + this.windowWidth + ',' + this.windowHeight)
+      else argv.push('--headless=new', '--disable-gpu')
+      argv.push('about:blank')
+      const child = spawn(edge, argv, { stdio: 'ignore', windowsHide: !this.headed })
+      this.child = child
+      child.once('exit', (code, signal) => {
+        if (this.child !== child) return
+        const wasStopping = this.stopping
+        this.child = null
+        this.cdp?.close()
+        this.cdp = null
+        this.status = 'stopped'
+        if (!wasStopping) {
+          this.lastError = 'browser exited (code=' + code + ' signal=' + (signal ?? 'none') + ')'
+          this.note('error', this.lastError)
+          void this.releaseProfile(dir)
+        }
+      })
+      child.once('error', error => {
+        if (this.child !== child) return
+        this.child = null
+        this.cdp?.close()
+        this.cdp = null
+        this.status = 'error'
+        this.lastError = 'browser failed to start: ' + (error?.message ?? error)
+        this.note('error', this.lastError)
+        void this.releaseProfile(dir)
+      })
+      owner.browserPid = child.pid ?? null
+      await writeFile(join(dir, PROFILE_OWNER), JSON.stringify(owner))
+      const endpoint = await this.waitForDevTools(dir, child)
+      this.port = endpoint.port
+      await this.waitForVersion(endpoint.port, endpoint.path, child)
+      const tab = await this.newTab(endpoint.port, 'about:blank')
+      if (this.child !== child) throw new Error(this.lastError || 'pilot: browser stopped during launch')
       this.cdp = new Cdp(tab.webSocketDebuggerUrl)
       await this.cdp.call('Page.enable')
       await this.cdp.call('Runtime.enable')
       await this.cdp.call('DOM.enable')
       this.status = 'ready'
       this.lastError = ''
-      this.note('info', `browser ready on port ${port}`)
+      this.note('info', 'browser ready on port ' + this.port)
     } catch (error) {
-      this.status = 'error'
       this.lastError = String(error.message ?? error)
       this.note('error', this.lastError)
-      await this.stop()
+      try { await this.stop() } catch (cleanupError) { this.note('warn', 'launch cleanup failed: ' + cleanupError.message) }
+      this.status = 'error'
       throw error
     }
   }
 
-  async waitForVersion(port) {
-    let foreign = false
-    for (let i = 0; i < 60; i++) {
-      await sleep(500)
+  async waitForDevTools(dir, child) {
+    const deadline = Date.now() + NAV_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      if (this.child !== child || child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(this.lastError || 'pilot: browser exited before exposing DevTools')
+      }
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
-        if (!res.ok) continue
-        const version = await res.json()
-        // Own the endpoint: a browser answering on this port that is not the
-        // child just spawned belongs to another session, and driving it would
-        // hand this session's navigation to a stranger's page.
-        if (!String(version.webSocketDebuggerUrl ?? '').includes(`:${port}/`)) {
-          foreign = true
-          continue
-        }
-        return version
+        const [rawPort, path] = (await readFile(join(dir, 'DevToolsActivePort'), 'utf8')).trim().split(String.fromCharCode(10)).map(line => line.trim())
+        const port = Number(rawPort)
+        if (Number.isInteger(port) && port > 0 && port < 65536 && /^[/]devtools[/]browser[/][A-Za-z0-9-]+$/.test(path)) return { port, path }
       } catch {}
+      await sleep(50)
     }
-    throw new Error(foreign
-      ? `pilot: port ${port} is answering for another browser session; retry to pick a free port`
-      : 'pilot: browser did not expose the debugging endpoint in time')
+    throw new Error('pilot: browser did not write its private DevTools endpoint in time')
+  }
+
+  async waitForVersion(port, expectedPath, child = this.child) {
+    const deadline = Date.now() + NAV_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      if (child !== null && this.child !== child) throw new Error(this.lastError || 'pilot: browser exited during launch')
+      try {
+        const res = await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1000) })
+        if (res.ok) {
+          const version = await res.json()
+          const endpoint = new URL(version.webSocketDebuggerUrl)
+          if (Number(endpoint.port) === port && (expectedPath === undefined || endpoint.pathname === expectedPath)) return version
+        }
+      } catch {}
+      await sleep(50)
+    }
+    throw new Error('pilot: browser did not expose its own debugging endpoint in time')
   }
 
   async newTab(port, url) {
     const res = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' })
     if (!res.ok) throw new Error(`pilot: could not create tab (http ${res.status})`)
-    return res.json()
+    const tab = await res.json()
+    // The tab must live on the same loopback DevTools port this launch owns and
+    // on a page path: a local process that grabs the port must not be able to
+    // hand the pilot a foreign WebSocket endpoint.
+    let endpoint = null
+    try { endpoint = new URL(tab?.webSocketDebuggerUrl) } catch {}
+    if (endpoint === null || !LOOPBACK_HOSTNAMES.has(endpoint.hostname) || Number(endpoint.port) !== port || !/^\/devtools\/page\/[A-Za-z0-9-]+$/.test(endpoint.pathname)) {
+      throw new Error('pilot: browser returned a tab endpoint outside its own loopback DevTools port')
+    }
+    return tab
   }
 
   async navigate(url) {
     await this.ensure()
-    await this.cdp.call('Page.navigate', { url }, NAV_TIMEOUT_MS)
-    await Promise.race([this.cdp.once('Page.loadEventFired', NAV_TIMEOUT_MS).catch(() => {}), sleep(NAV_TIMEOUT_MS)])
+    const cdp = this.cdp
+    const controller = new AbortController()
+    const loading = this.waitForLoad(NAV_TIMEOUT_MS, controller.signal)
+    try {
+      const result = await cdp.call('Page.navigate', { url }, NAV_TIMEOUT_MS)
+      if (result.errorText) throw new Error('pilot: navigation failed: ' + result.errorText)
+      await loading
+      if (this.cdp !== cdp || cdp.closed) throw new Error('pilot: browser closed during navigation')
+    } finally { controller.abort() }
     this.url = url
     this.title = await this.readTitle()
     this.note('nav', url)
@@ -426,7 +516,7 @@ export class Pilot {
           const r = el.getBoundingClientRect()
           if (r.width === 0 && r.height === 0) continue
           const tag = el.tagName.toLowerCase()
-          const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || el.name || el.placeholder || '').trim().slice(0, 100)
+          const label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || el.title || el.name || el.placeholder || '').trim().slice(0, 100)
           els.push({ el, ref: els.length + 1, tag, type: el.getAttribute('type') || '', label, href: el.href || '' })
           if (els.length >= ${MAX_ELEMENTS}) break
         }
@@ -458,12 +548,9 @@ export class Pilot {
   }
 
   /** Wait for the next load event or the timeout — lets navigations settle. Never rejects. */
-  async waitForLoad(timeoutMs = 3000) {
+  async waitForLoad(timeoutMs = 3000, signal) {
     if (this.cdp === null) return
-    await Promise.race([
-      this.cdp.once('Page.loadEventFired', timeoutMs).catch(() => {}),
-      sleep(timeoutMs),
-    ])
+    await this.cdp.once('Page.loadEventFired', timeoutMs, signal).catch(() => {})
   }
 
   /** Pause for async page content to settle. */
@@ -595,14 +682,14 @@ export class Pilot {
           const el = entry.el
           el.scrollIntoView({ block: 'center' })
           el.click()
-          return { ok: true, ref: ${target}, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').slice(0, 120) }
+          return { ok: true, ref: ${target}, tag: el.tagName.toLowerCase(), text: (el.innerText || (el.type === 'password' ? '' : el.value) || '').slice(0, 120) }
         })()`
       : `(() => {
           const el = document.querySelector(${JSON.stringify(target)})
           if (!el) return { ok: false, error: 'no element matches selector' }
           el.scrollIntoView({ block: 'center' })
           el.click()
-          return { ok: true, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').slice(0, 120) }
+          return { ok: true, tag: el.tagName.toLowerCase(), text: (el.innerText || (el.type === 'password' ? '' : el.value) || '').slice(0, 120) }
         })()`
     const { result, exceptionDetails } = await this.cdp.call('Runtime.evaluate', {
       expression,
@@ -638,7 +725,7 @@ export class Pilot {
       returnByValue: true,
     })
     if (exceptionDetails) return { ok: false, error: exceptionDetails.text ?? 'evaluate failed' }
-    this.note('type', `${String(target)} <= ${text.slice(0, 60)}`)
+    this.note('type', String(target) + ' (' + text.length + ' characters)')
     await this.captureShot()
     return result.value
   }
@@ -867,61 +954,73 @@ export class Pilot {
   }
 
   async stop() {
-    this.stopping = true
-    this.cdp?.close()
-    this.cdp = null
-    const child = this.child
-    this.child = null
-    if (child !== null) {
-      try {
-        if (process.platform === 'win32') {
-          await new Promise(resolve => {
-            const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-            killer.once('exit', resolve)
-            killer.once('error', resolve)
-          })
-        } else {
-          child.kill('SIGKILL')
-        }
-      } catch {}
-      // taskkill resolves when the kill is issued, not when the tree is gone:
-      // the profile's handles are released a moment later, so wait for the
-      // browser process itself before the first removal attempt.
-      for (let waited = 0; waited < 3000 && child.exitCode === null && child.signalCode === null; waited += 50) {
-        await sleep(50)
-      }
-    }
-    if (this.profileDir !== null) await this.releaseProfile()
-    this.status = 'stopped'
-    this.url = ''
-    this.title = ''
-    this.note('info', 'browser stopped')
-    this.stopping = false
+    if (this.stopTask !== null) return this.stopTask
+    const task = this.stopBrowser()
+    this.stopTask = task
+    try { return await task } finally { if (this.stopTask === task) this.stopTask = null }
   }
 
-  /**
-   * Remove this session's profile directory. The path is dropped only once the
-   * deletion is confirmed; a failure is logged and queued for the next sweep
-   * instead of being swallowed, which is how orphans used to accumulate.
-   */
-  async releaseProfile() {
+  async stopBrowser() {
+    this.stopping = true
+    const child = this.child
     const dir = this.profileDir
+    this.cdp?.close()
+    this.cdp = null
+    try {
+      if (child !== null) {
+        if (process.platform === 'win32' && validPid(child.pid)) {
+          await new Promise(resolve => {
+            const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+            const timer = setTimeout(() => { killer.kill(); resolve() }, 5000)
+            const done = () => { clearTimeout(timer); resolve() }
+            killer.once('exit', done)
+            killer.once('error', done)
+          })
+        } else if (validPid(child.pid)) {
+          child.kill('SIGKILL')
+        }
+        for (let waited = 0; waited < 3000 && child.exitCode === null && child.signalCode === null; waited += 50) await sleep(50)
+        if (child.exitCode === null && child.signalCode === null && processIsAlive(child.pid)) {
+          this.status = 'error'
+          this.lastError = 'pilot: browser process did not stop; its profile was kept for a safe retry'
+          this.note('error', this.lastError)
+          throw new Error(this.lastError)
+        }
+        if (this.child === child) this.child = null
+      }
+      const removed = dir === null || await this.releaseProfile(dir)
+      this.status = 'stopped'
+      this.url = ''
+      this.title = ''
+      this.port = 0
+      this.lastSnapshot = null
+      this.lastShot = null
+      this.lastShotAt = 0
+      this.note('info', removed ? 'browser stopped; profile removed' : 'browser stopped; profile cleanup pending')
+      return { stopped: true, profileRemoved: removed }
+    } finally {
+      this.stopping = false
+    }
+  }
+
+  /** Remove only the captured profile, never a replacement from a newer launch. */
+  async releaseProfile(dir = this.profileDir) {
     if (dir === null) return true
     liveProfileDirs.delete(dir)
     if (await removeProfileDir(dir, (type, msg) => this.note(type, msg))) {
-      this.profileDir = null
+      profileCleanupBacklog.delete(dir)
+      if (this.profileDir === dir) this.profileDir = null
       return true
     }
     profileCleanupBacklog.set(dir, profileCleanupBacklog.get(dir) ?? 0)
-    // Handles usually clear a moment after the browser dies: retry once off the
-    // stop path instead of leaving the directory for the next process.
     const retry = setTimeout(() => void gcStaleProfiles(), PROFILE_REMOVE_ATTEMPTS * PROFILE_REMOVE_BACKOFF_MS * 2)
     retry.unref?.()
     return false
   }
 
   async dispose() {
-    await this.stop()
+    this.disposed = true
+    return this.withOp(() => this.stop())
   }
 }
 
@@ -930,6 +1029,11 @@ export class PilotPool {
   constructor(pilotOptions = {}) {
     this.pilotOptions = pilotOptions
     this.pilots = new Map()
+    /** Pilots whose stop failed or is still running, kept reachable for a retry. */
+    this.retired = new Map()
+    this.pendingDisposals = new Set()
+    /** One error per failing pilot, so retries cannot grow this without bound. */
+    this.failures = new Map()
     this.primary = null
     this.panelSession = null
   }
@@ -937,9 +1041,12 @@ export class PilotPool {
   for(sessionKey) {
     let pilot = this.pilots.get(sessionKey)
     if (pilot === undefined) {
+      this.gc()
+      if (this.pilots.size >= POOL_CAP) {
+        throw new Error('pilot: all ' + POOL_CAP + ' browser sessions are busy; run pilot_close in an unused session and retry')
+      }
       pilot = new Pilot(this.pilotOptions)
       this.pilots.set(sessionKey, pilot)
-      this.gc()
     }
     pilot.lastUsedAt = Date.now()
     this.primary = sessionKey
@@ -989,24 +1096,102 @@ export class PilotPool {
       }))
   }
 
+  /**
+   * Free one pool slot. A session that never launched a browser, or already
+   * stopped one, is safe to drop at once; a live browser is evicted only when
+   * no operation is in flight and it has been idle past the grace window.
+   * @returns whether a slot was freed.
+   */
   gc() {
-    if (this.pilots.size <= POOL_CAP) return
+    this.retryRetired()
+    if (this.pilots.size < POOL_CAP) return true
     const candidates = [...this.pilots.entries()]
       .filter(([key]) => key !== this.primary && key !== this.panelSession)
-      .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)
-    if (candidates.length === 0) return
-    const [key, pilot] = candidates[0]
+      .filter(([, pilot]) => pilot.activeOps === 0)
+    const lastUsed = pilot => pilot.lastUsedAt ?? 0
+    const cold = candidates.filter(([, pilot]) => pilot.child === null && pilot.profileDir === null)
+    const warm = candidates
+      .filter(([, pilot]) => pilot.child !== null || pilot.profileDir !== null)
+      .filter(([, pilot]) => Date.now() - lastUsed(pilot) >= EVICTION_GRACE_MS)
+    const [key, pilot] = [...cold, ...warm].sort((a, b) => lastUsed(a[1]) - lastUsed(b[1]))[0] ?? []
+    if (key === undefined) return false
     this.pilots.delete(key)
     if (key === this.panelSession) this.panelSession = null
-    void pilot.dispose()
+    this.retire(pilot)
+    return true
   }
 
+  /** Retry every pilot whose stop failed earlier, without waiting for it again here. */
+  retryRetired() {
+    for (const pilot of [...this.retired.keys()]) this.retire(pilot)
+  }
+
+  /**
+   * Dispose one pilot and keep it reachable until its stop actually succeeds.
+   * The returned promise never rejects: a failure is recorded per pilot and
+   * retried by the next gc()/disposeAll(); a pilot whose profile removal is
+   * still pending is reported instead of being counted as fully cleaned.
+   * @param pilot - the pilot to retire.
+   * @returns a promise resolved with { pilot, removed } or { pilot, error }.
+   */
+  retire(pilot) {
+    const existing = this.retired.get(pilot)
+    if (existing?.task !== undefined && existing?.task !== null) return existing.task
+    const entry = existing ?? { task: null }
+    this.retired.set(pilot, entry)
+    const task = Promise.resolve()
+      .then(() => pilot.dispose())
+      .then(
+        value => {
+          this.failures.delete(pilot)
+          const removed = value?.profileRemoved !== false
+          if (removed) {
+            this.retired.delete(pilot)
+          } else {
+            // The browser stopped but its profile directory is still there.
+            // Keep the same Pilot reachable: stop() -> releaseProfile() runs
+            // again on the next gc()/disposeAll().
+            entry.task = null
+          }
+          return { pilot, removed }
+        },
+        error => {
+          this.failures.set(pilot, error)
+          entry.task = null
+          return { pilot, error }
+        },
+      )
+    entry.task = task
+    this.pendingDisposals.add(task)
+    task.then(() => this.pendingDisposals.delete(task))
+    return task
+  }
+
+  /**
+   * Stop every browser this pool owns, including pilots retired earlier.
+   * A stop that really fails rejects (the pilot stays reachable for a retry);
+   * a profile that could not be removed yet resolves with cleanupPending.
+   * @returns {Promise<{cleaned: number, cleanupPending: boolean, retained: number}>}
+   */
   async disposeAll() {
     const pilots = [...this.pilots.values()]
     this.pilots.clear()
     this.primary = null
     this.panelSession = null
-    for (const pilot of pilots) await pilot.dispose()
+    for (const pilot of pilots) this.retire(pilot)
+    for (const pilot of [...this.retired.keys()]) this.retire(pilot)
+    const tasks = [...this.pendingDisposals]
+    const results = await Promise.all(tasks)
+    const failed = results.filter(result => result.error !== undefined)
+    const cleaned = results.filter(result => result.error === undefined && result.removed === true).length
+    const cleanupPending = results.some(result => result.error === undefined && result.removed === false)
+    if (failed.length > 0) {
+      const error = new AggregateError(failed.map(result => result.error), 'pilot: one or more browser sessions could not be stopped')
+      error.cleanupPending = true
+      error.retained = this.retired.size
+      throw error
+    }
+    return { cleaned, cleanupPending, retained: this.retired.size }
   }
 }
 
@@ -1119,15 +1304,14 @@ export async function saveScreenshot(pilot, path) {
   return { ok: true, path, bytes: shot.length }
 }
 
-export function apply(ctx) {
-  // Optional row config (`config: { headed, windowWidth, windowHeight }`).
-  // DSH_PILOT_HEADED alone is enough to flip the window mode; the config keys
-  // are read defensively so a missing or malformed config changes nothing.
-  const rowConfig = typeof ctx?.config === 'object' && ctx.config !== null ? ctx.config : {}
+export function apply(ctx, config = {}) {
+  // Cordis passes the row config as apply's second argument, not ctx.config.
+  const rowConfig = config !== null && typeof config === 'object' ? config : {}
   const pool = new PilotPool({
     headed: typeof rowConfig.headed === 'boolean' ? rowConfig.headed : undefined,
-    windowWidth: Number.isFinite(rowConfig.windowWidth) ? rowConfig.windowWidth : undefined,
-    windowHeight: Number.isFinite(rowConfig.windowHeight) ? rowConfig.windowHeight : undefined,
+    windowWidth: rowConfig.windowWidth,
+    windowHeight: rowConfig.windowHeight,
+    edgePath: rowConfig.edgePath,
   })
 
   // ---- loopback HTTP API for the cockpit panel (shows the most recent pilot) ----
@@ -1137,9 +1321,9 @@ export function apply(ctx) {
       kind: 'prefix',
       path: '/dsh-pilot',
       handler: async (req, res) => {
-        const remote = req.socket.remoteAddress ?? ''
-        if (!LOOPBACKS.has(remote)) {
-          sendJson(res, 403, { error: 'loopback only' })
+        const rejected = requestRejection(req)
+        if (rejected !== null) {
+          sendJson(res, rejected.status, { error: rejected.error })
           return
         }
         const pathname = new URL(req.url ?? '/', 'http://x').pathname
@@ -1194,7 +1378,7 @@ export function apply(ctx) {
             sendJson(res, 404, { error: 'no such endpoint' })
           }
         } catch (error) {
-          sendJson(res, 500, { error: String(error.message ?? error) })
+          sendJson(res, error instanceof SyntaxError ? 400 : 500, { error: String(error.message ?? error) })
         }
       },
     }), 'dsh-pilot: web routes')
@@ -1466,10 +1650,10 @@ export function apply(ctx) {
         obj({}),
         async (_args, exec) => {
           const pilot = pool.for(exec.agent?.session?.id ?? 'default')
-          await pilot.withOp(() => pilot.stop())
-          return { ok: true, status: pilot.status }
+          const result = await pilot.withOp(() => pilot.stop())
+          return { ok: result.profileRemoved, status: pilot.status, cleanupPending: !result.profileRemoved }
         },
-        value => [{ type: 'text', text: `browser stopped (${value.status})` }],
+        value => [{ type: 'text', text: value.cleanupPending ? 'browser stopped; profile cleanup is pending and will be retried' : `browser stopped (${value.status}); profile removed` }],
       ),
     ]
     for (const def of defs) {
@@ -1477,5 +1661,10 @@ export function apply(ctx) {
     }
   }
 
-  ctx.effect(() => () => pool.disposeAll(), 'dsh-pilot: browser pool cleanup')
+  // Cordis does not attach a handler to a disposer's promise here: return a
+  // handled one and record the failure, so an unkillable browser cannot turn
+  // host shutdown into an unhandled rejection.
+  ctx.effect(() => () => pool.disposeAll().catch(error => {
+    try { console.error('[dsh-pilot] browser pool cleanup failed: ' + String(error?.message ?? error)) } catch {}
+  }), 'dsh-pilot: browser pool cleanup')
 }

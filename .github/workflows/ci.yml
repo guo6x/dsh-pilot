@@ -5,17 +5,38 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install pnpm
+        run: npm install -g pnpm@11.28.5
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build, test, and inspect release package
+        run: pnpm test
+      - name: Verify committed Git-install bundles are current
+        run: git diff --exit-code -- lib
+
+  portable-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install pnpm
-        run: npm install -g pnpm@11
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Build, test, and inspect release package
-        run: pnpm test
+      - name: Test platform-independent contracts without a browser download
+        run: node --test tests/unit.mjs tests/http.mjs

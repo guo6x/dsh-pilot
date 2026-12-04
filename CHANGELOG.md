@@ -1,6 +1,33 @@
 # Changelog
 
-All notable changes to dsh-pilot. Versions follow the running history of the GitHub repo; installs pin to `master` (or a specific version once npm publishing is enabled).
+All notable changes to dsh-pilot. Releases are distributed through this GitHub repository and version tags, not the unrelated unscoped npm package.
+
+## [0.7.4] - 2026-12-04
+
+### Fixed
+
+- Read plugin row options from Cordis `apply(ctx, config)` rather than the non-injected `ctx.config` service. Version 0.7.3 could fail activation on DSH 0.2.2-rc.5; headed/window options now reach each session.
+- Reserve browser debugging ports atomically with Chromium's port-zero launch, then verify the private `DevToolsActivePort` browser token. Simultaneous sessions no longer race for a probed port.
+- Record profile ownership and require both recorded processes to be gone before a stale sweep. Live hosts, unknown/legacy profiles and malformed ownership records are never removed solely because of their age.
+- Make failed launches retryable, share in-flight launches, preserve newer profile references during delayed cleanup, and await browsers already evicted from the pool. Retry Windows handle-release errors and report pending cleanup instead of declaring it complete.
+- Subscribe to load events before navigation, surface CDP navigation errors, and cancel event/command waits when aborted or disconnected. Fast pages no longer miss their load event and wait for the full timeout.
+- Detect machine-wide and per-user Windows Chrome installations as well as Edge. Support `DSH_PILOT_BROWSER` or row `edgePath` for nonstandard executable locations.
+- Keep a browser that refuses to stop reachable and retry it on the next shutdown instead of dropping it with the pool entry. `disposeAll` returns `{ cleaned, cleanupPending, retained }` where `cleaned` counts only sessions whose profile is actually gone: a real stop failure still rejects, a profile that could not be removed yet is reported as `cleanupPending` and stays retired, and each later `disposeAll` retries the same Pilot until the directory is removed. Failures are recorded once per pilot.
+- Refuse to launch a new browser while the previous profile directory is still on disk, instead of overwriting `profileDir` and losing the path the retry needs.
+- Never evict a session with an operation in flight; a live browser is evicted only after a minute idle, and a full pool refuses a new session with an explicit error rather than exceeding the cap or stopping someone else's page. A disposed pilot can no longer relaunch itself, while `pilot_close` still leaves the session restorable.
+- Validate the `webSocketDebuggerUrl` returned by `/json/new` against the launch's own loopback port and a `/devtools/page/` path before connecting.
+- Attach a handler to the pool disposer registered with `ctx.effect`, so a failed cleanup at host shutdown is logged instead of becoming an unhandled rejection.
+
+### Security
+
+- Do not retain typed values in the cockpit action log or echo password input values in normal snapshots / click results. This does not hide values a user explicitly reads through `pilot_eval` or tool argument logging controlled by the host.
+- Cockpit HTTP routes now require loopback peers, a local Host matching the listening port, and matching browser Origin / Fetch Metadata. Cross-site and DNS-rebinding requests are refused before actions; mutations require JSON. This is not authentication against other local programs.
+
+### Tests
+
+- Add configuration, lookup-retry, profile-race, cross-host ownership, browser-discovery, in-flight launch and pool-disposal regressions.
+- Exercise cockpit request fencing through a real local HTTP server, including simple cross-origin POSTs, null/malformed origins and hostile Hosts.
+- Browser navigation, form, history, concurrent-session cookie isolation, crash and cleanup tests now use only local fixtures; generated suite artifacts are removed.
 
 ## [0.7.3] - 2026-10-05
 
