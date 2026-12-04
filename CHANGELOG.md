@@ -17,6 +17,8 @@ All notable changes to dsh-pilot. Releases are distributed through this GitHub r
 - Never evict a session with an operation in flight; a live browser is evicted only after a minute idle, and a full pool refuses a new session with an explicit error rather than exceeding the cap or stopping someone else's page. A disposed pilot can no longer relaunch itself, while `pilot_close` still leaves the session restorable.
 - Validate the `webSocketDebuggerUrl` returned by `/json/new` against the launch's own loopback port and a `/devtools/page/` path before connecting.
 - Attach a handler to the pool disposer registered with `ctx.effect`, so a failed cleanup at host shutdown is logged instead of becoming an unhandled rejection.
+- Re-verify and release a previous session before resetting identity or allocating a new profile. After an unverifiable stop, `ensure()` now refuses to launch a replacement and keeps the endpoint identity and profile until the old browser is proven gone.
+- Close the real browser through its own browser-level DevTools endpoint when the spawned handle was a Windows launcher that already exited, and verify that endpoint stops answering before reporting a stopped session. Discovery now tolerates a launcher handoff (including one that happens after the session is ready) instead of treating the handle's exit as the browser's death, and a profile whose browser pid cannot be proven is never auto-swept. The endpoint identity (port + `/devtools/browser/<id>`) is checked before closing, so a reused port is never closed as ours. Based on the report and analysis in [#10](https://github.com/guo6x/dsh-pilot/issues/10) by @cryaciccl.
 
 ### Security
 

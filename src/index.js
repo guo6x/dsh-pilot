@@ -141,10 +141,12 @@ export async function gcStaleProfiles() {
     if (modified > cutoff) continue
     let owner
     try { owner = JSON.parse(await readFile(join(dir, PROFILE_OWNER), 'utf8')) } catch { continue }
-    // A marker without a recorded browser pid is never auto-removed: a crash in
-    // the first moment of a launch leaves no safe way to prove the browser is
-    // gone, so those directories stay for manual review (see README limits).
-    if (owner?.version !== 1 || !validPid(owner.ownerPid) || !validPid(owner.browserPid)) continue
+    // Only a marker whose browser pid was proven over CDP is sweepable. A crash
+    // in the first moment of a launch, an exited launcher stub, and legacy
+    // markers without provenance are never auto-removed: a dead pid is not
+    // proof that the real browser is gone (see README limits).
+    if (owner?.version !== 1 || owner.browserPidSource !== 'cdp') continue
+    if (!validPid(owner.ownerPid) || !validPid(owner.browserPid)) continue
     if (processIsAlive(owner.ownerPid) || processIsAlive(owner.browserPid)) continue
     await removeProfileDir(dir)
   }
@@ -271,6 +273,14 @@ export class Pilot {
     this.child = null
     this.cdp = null
     this.port = 0
+    /** Browser-level DevTools endpoint this launch owns: { port, path }. */
+    this.devtools = null
+    /** Whether the spawned handle was a launcher that handed off and exited. */
+    this.launcherExited = false
+    /** PID recorded in the profile owner marker; null when it is not the browser. */
+    this.browserPid = null
+    /** Provenance of that pid: 'cdp' when SystemInfo proved it, else 'unknown'. */
+    this.browserPidSource = 'unknown'
     this.profileDir = null
     this.opLock = Promise.resolve()
     this.stopping = false
@@ -341,8 +351,29 @@ export class Pilot {
     try { await task } finally { if (this.startTask === task) this.startTask = null }
   }
 
+  /** Spawn the browser process. Tests override this to emulate a launcher stub. */
+  spawnBrowser(edge, argv) {
+    return spawn(edge, argv, { stdio: 'ignore', windowsHide: !this.headed })
+  }
+
   async startBrowser() {
+    // Finish or re-verify any previous session BEFORE resetting identity or
+    // allocating a new profile. A stop that cannot be proven keeps its
+    // identity/profile and blocks the replacement launch: losing that proof
+    // here would make a new browser look like a successful recovery.
+    if (this.child !== null || this.devtools !== null) await this.stop()
+    if (this.profileDir !== null) {
+      // Never overwrite this.profileDir with a new directory while the previous
+      // one is still on disk: the old path would become unreachable for the
+      // retry, and the next launch would silently inherit a leaked profile.
+      const removed = await this.releaseProfile()
+      if (!removed) throw new Error('pilot: the previous browser profile could not be removed; refusing to start another browser until cleanup succeeds')
+    }
     this.status = 'starting'
+    this.devtools = null
+    this.launcherExited = false
+    this.browserPid = null
+    this.browserPidSource = 'unknown'
     if (!profileSweepStarted) {
       profileSweepStarted = true
       void gcStaleProfiles()
@@ -350,19 +381,10 @@ export class Pilot {
     this.note('info', 'launching browser')
     try {
       const edge = this.findEdge()
-      if (this.child !== null) await this.stop()
-      if (this.profileDir !== null) {
-        // Never overwrite this.profileDir with a new directory while the previous
-        // one is still on disk: the old path would become unreachable for the
-        // retry, and the next launch would silently inherit a leaked profile.
-        const removed = await this.releaseProfile()
-        if (!removed) throw new Error('pilot: the previous browser profile could not be removed; refusing to start another browser until cleanup succeeds')
-      }
-      this.status = 'starting'
       const dir = await mkdtemp(join(tmpdir(), PROFILE_PREFIX))
       this.profileDir = dir
       liveProfileDirs.add(dir)
-      const owner = { version: 1, ownerPid: process.pid, browserPid: null }
+      const owner = { version: 1, ownerPid: process.pid, browserPid: null, browserPidSource: 'unknown' }
       await writeFile(join(dir, PROFILE_OWNER), JSON.stringify(owner))
       // The OS reserves an ephemeral port atomically. Probing a fixed port and
       // spawning later leaves a race between simultaneous sessions/hosts.
@@ -370,20 +392,47 @@ export class Pilot {
       if (this.headed) argv.push('--window-size=' + this.windowWidth + ',' + this.windowHeight)
       else argv.push('--headless=new', '--disable-gpu')
       argv.push('about:blank')
-      const child = spawn(edge, argv, { stdio: 'ignore', windowsHide: !this.headed })
+      const child = this.spawnBrowser(edge, argv)
       this.child = child
       child.once('exit', (code, signal) => {
         if (this.child !== child) return
         const wasStopping = this.stopping
         this.child = null
-        this.cdp?.close()
-        this.cdp = null
-        this.status = 'stopped'
-        if (!wasStopping) {
-          this.lastError = 'browser exited (code=' + code + ' signal=' + (signal ?? 'none') + ')'
-          this.note('error', this.lastError)
-          void this.releaseProfile(dir)
+        if (this.status === 'starting') {
+          // A Windows launcher stub hands the launch to the real browser and
+          // exits before the browser serves its endpoint. The spawned handle is
+          // not the browser, so keep discovery running and stop claiming the
+          // launcher pid as the browser in the profile owner marker.
+          this.launcherExited = true
+          this.note('info', 'launcher exited (code=' + code + '); waiting for the browser endpoint')
+          void this.markBrowserUnknown(dir)
+          return
         }
+        // A ready session can still lose only a launcher handle. Ask the owned
+        // endpoint (with a short retry window for a busy/starting browser)
+        // before declaring the browser dead, so a handoff never tears down a
+        // live browser or its profile.
+        void (async () => {
+          let state = await this.endpointState()
+          for (let attempt = 0; attempt < 3 && state === 'gone'; attempt++) {
+            await sleep(300)
+            state = await this.endpointState()
+          }
+          if (state === 'ours') {
+            this.launcherExited = true
+            this.note('info', 'launcher exited; the browser still owns its endpoint')
+            void this.markBrowserUnknown(dir)
+            return
+          }
+          this.cdp?.close()
+          this.cdp = null
+          this.status = 'stopped'
+          if (!wasStopping) {
+            this.lastError = 'browser exited (code=' + code + ' signal=' + (signal ?? 'none') + ')'
+            this.note('error', this.lastError)
+            void this.releaseProfile(dir)
+          }
+        })().catch(() => {})
       })
       child.once('error', error => {
         if (this.child !== child) return
@@ -395,13 +444,29 @@ export class Pilot {
         this.note('error', this.lastError)
         void this.releaseProfile(dir)
       })
-      owner.browserPid = child.pid ?? null
-      await writeFile(join(dir, PROFILE_OWNER), JSON.stringify(owner))
+      // The spawned handle may be a launcher, not the browser: never persist its
+      // pid as ownership proof. Discovery records the real pid only once the
+      // browser-level CDP endpoint proves it.
       const endpoint = await this.waitForDevTools(dir, child)
       this.port = endpoint.port
+      this.devtools = { port: endpoint.port, path: endpoint.path }
       await this.waitForVersion(endpoint.port, endpoint.path, child)
+      const provenPid = await this.discoverBrowserPid()
+      if (provenPid !== null) {
+        this.browserPid = provenPid
+        this.browserPidSource = 'cdp'
+        await this.writeOwnerMarker(dir)
+        this.note('info', 'browser pid proven over CDP: ' + provenPid)
+      } else {
+        // No trustworthy pid: keep the marker unknown so a stale sweep never
+        // deletes a profile whose browser may still be running.
+        await this.writeOwnerMarker(dir)
+      }
       const tab = await this.newTab(endpoint.port, 'about:blank')
-      if (this.child !== child) throw new Error(this.lastError || 'pilot: browser stopped during launch')
+      // The handle may be a launcher that already exited; only a stop request or
+      // a different launch supersedes this one.
+      if (this.stopping) throw new Error('pilot: browser stopped during launch')
+      if (this.child !== null && this.child !== child) throw new Error(this.lastError || 'pilot: browser launch was superseded')
       this.cdp = new Cdp(tab.webSocketDebuggerUrl)
       await this.cdp.call('Page.enable')
       await this.cdp.call('Runtime.enable')
@@ -421,8 +486,12 @@ export class Pilot {
   async waitForDevTools(dir, child) {
     const deadline = Date.now() + NAV_TIMEOUT_MS
     while (Date.now() < deadline) {
-      if (this.child !== child || child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(this.lastError || 'pilot: browser exited before exposing DevTools')
+      if (this.stopping) throw new Error('pilot: browser stopped during launch')
+      // A launcher stub may exit before the real browser binds its endpoint.
+      // The spawned handle is not the browser; only a different launch
+      // supersedes this one, and the deadline decides failure.
+      if (this.child !== null && this.child !== child) {
+        throw new Error(this.lastError || 'pilot: browser launch was superseded')
       }
       try {
         const [rawPort, path] = (await readFile(join(dir, 'DevToolsActivePort'), 'utf8')).trim().split(String.fromCharCode(10)).map(line => line.trim())
@@ -437,7 +506,8 @@ export class Pilot {
   async waitForVersion(port, expectedPath, child = this.child) {
     const deadline = Date.now() + NAV_TIMEOUT_MS
     while (Date.now() < deadline) {
-      if (child !== null && this.child !== child) throw new Error(this.lastError || 'pilot: browser exited during launch')
+      if (this.stopping) throw new Error('pilot: browser stopped during launch')
+      if (this.child !== null && this.child !== child) throw new Error(this.lastError || 'pilot: browser launch was superseded')
       try {
         const res = await fetch('http://127.0.0.1:' + port + '/json/version', { signal: AbortSignal.timeout(1000) })
         if (res.ok) {
@@ -960,6 +1030,98 @@ export class Pilot {
     try { return await task } finally { if (this.stopTask === task) this.stopTask = null }
   }
 
+  /**
+   * Ask the browser-level DevTools endpoint for its real OS pid. Chromium's
+   * SystemInfo.getProcessInfo reports the browser process id, which is the OS
+   * pid of the actual browser (not of a launcher that may have spawned it).
+   * @returns the proven pid, or null when the platform/endpoint does not answer.
+   */
+  async discoverBrowserPid() {
+    const devtools = this.devtools
+    if (devtools === null || this.port <= 0) return null
+    const url = 'ws://127.0.0.1:' + devtools.port + devtools.path
+    return await new Promise(resolve => {
+      let settled = false
+      const done = value => { if (!settled) { settled = true; resolve(value) } }
+      let ws
+      try { ws = new WebSocket(url) } catch { done(null); return }
+      const timer = setTimeout(() => { try { ws.close() } catch {}; done(null) }, 3000)
+      timer.unref?.()
+      ws.addEventListener('open', () => {
+        try { ws.send(JSON.stringify({ id: 1, method: 'SystemInfo.getProcessInfo' })) } catch { done(null) }
+      })
+      ws.addEventListener('message', event => {
+        let message
+        try { message = JSON.parse(String(event.data)) } catch { return }
+        if (message.id !== 1) return
+        clearTimeout(timer)
+        try { ws.close() } catch {}
+        const browser = Array.isArray(message.result?.processInfo)
+          ? message.result.processInfo.find(info => info?.type === 'browser')
+          : null
+        done(validPid(browser?.id) ? browser.id : null)
+      })
+      ws.addEventListener('error', () => { clearTimeout(timer); done(null) })
+      ws.addEventListener('close', () => { clearTimeout(timer); done(null) })
+    })
+  }
+
+  /**
+   * What the recorded DevTools port currently serves: this launch's browser
+   * ('ours'), a different browser that reused the port ('foreign'), or nothing
+   * ('gone'). A foreign endpoint must never be closed as if it were ours.
+   */
+  async endpointState() {
+    const devtools = this.devtools
+    if (devtools === null || this.port <= 0) return 'gone'
+    let res
+    try {
+      res = await fetch('http://127.0.0.1:' + devtools.port + '/json/version', { signal: AbortSignal.timeout(800) })
+    } catch (error) {
+      // Only a refused connection proves that nothing is listening. A timeout,
+      // an abort, or any other transport error proves nothing and must never
+      // authorize closing/killing or deleting a profile.
+      const code = error?.cause?.code ?? error?.code
+      return code === 'ECONNREFUSED' ? 'gone' : 'unverifiable'
+    }
+    if (!res.ok) return 'unverifiable'
+    let version
+    try { version = await res.json() } catch { return 'unverifiable' }
+    let endpoint
+    try { endpoint = new URL(version?.webSocketDebuggerUrl) } catch { return 'unverifiable' }
+    if (Number(endpoint.port) !== devtools.port) return 'unverifiable'
+    return endpoint.pathname === devtools.path ? 'ours' : 'foreign'
+  }
+
+  /**
+   * Close the browser through its own browser-level DevTools endpoint. This is
+   * the only reliable path when the spawned handle was a launcher that exited.
+   * @returns {Promise<{closed: boolean, foreign?: boolean}>}
+   */
+  async closeOwnedBrowser() {
+    const devtools = this.devtools
+    if (devtools === null) return { closed: true }
+    const state = await this.endpointState()
+    if (state === 'gone') return { closed: true }
+    if (state === 'foreign') return { closed: false, foreign: true }
+    if (state === 'unverifiable') return { closed: false, unverifiable: true }
+    const url = 'ws://127.0.0.1:' + devtools.port + devtools.path
+    await new Promise(resolve => {
+      let settled = false
+      const done = () => { if (!settled) { settled = true; resolve() } }
+      let ws
+      try { ws = new WebSocket(url) } catch { done(); return }
+      const timer = setTimeout(() => { try { ws.close() } catch {}; done() }, 3000)
+      timer.unref?.()
+      ws.addEventListener('open', () => {
+        try { ws.send(JSON.stringify({ id: 1, method: 'Browser.close' })) } catch { done() }
+      })
+      ws.addEventListener('close', () => { clearTimeout(timer); done() })
+      ws.addEventListener('error', () => { clearTimeout(timer); done() })
+    })
+    return { closed: true }
+  }
+
   async stopBrowser() {
     this.stopping = true
     const child = this.child
@@ -967,6 +1129,19 @@ export class Pilot {
     this.cdp?.close()
     this.cdp = null
     try {
+      const close = await this.closeOwnedBrowser()
+      if (close.foreign) {
+        this.status = 'error'
+        this.lastError = 'pilot: the recorded DevTools port now belongs to a different browser; refusing to close it and keeping the profile because termination cannot be verified'
+        this.note('error', this.lastError)
+        throw new Error(this.lastError)
+      }
+      if (close.unverifiable) {
+        this.status = 'error'
+        this.lastError = 'pilot: the browser DevTools endpoint could not be verified (HTTP error, malformed reply or timeout); keeping the profile and refusing to report a stopped browser'
+        this.note('error', this.lastError)
+        throw new Error(this.lastError)
+      }
       if (child !== null) {
         if (process.platform === 'win32' && validPid(child.pid)) {
           await new Promise(resolve => {
@@ -988,6 +1163,22 @@ export class Pilot {
         }
         if (this.child === child) this.child = null
       }
+      // Success requires proof that the endpoint is closed: a live, foreign or
+      // unverifiable endpoint never authorizes deleting the profile.
+      let state = await this.endpointState()
+      const deadline = Date.now() + 5000
+      while (state !== 'gone' && Date.now() < deadline) {
+        await sleep(100)
+        state = await this.endpointState()
+      }
+      if (state !== 'gone') {
+        this.status = 'error'
+        this.lastError = 'pilot: browser DevTools endpoint could not be proven stopped (' + state + '); its profile was kept for a safe retry'
+        this.note('error', this.lastError)
+        throw new Error(this.lastError)
+      }
+      this.devtools = null
+      this.browserPid = null
       const removed = dir === null || await this.releaseProfile(dir)
       this.status = 'stopped'
       this.url = ''
@@ -1001,6 +1192,35 @@ export class Pilot {
     } finally {
       this.stopping = false
     }
+  }
+
+  /** Persist the current ownership proof into the profile marker. */
+  async writeOwnerMarker(dir = this.profileDir) {
+    if (dir === null) return
+    try {
+      const path = join(dir, PROFILE_OWNER)
+      const owner = JSON.parse(await readFile(path, 'utf8'))
+      owner.browserPid = this.browserPid
+      owner.browserPidSource = this.browserPid === null ? 'unknown' : this.browserPidSource
+      await writeFile(path, JSON.stringify(owner))
+    } catch {}
+  }
+
+  /**
+   * Drop unproven ownership from the marker so a dead launcher pid can never be
+   * mistaken for the browser during a stale sweep. A pid already proven over
+   * CDP is kept: a launcher exit is not evidence that the browser died.
+   */
+  async markBrowserUnknown(dir = this.profileDir) {
+    if (dir === null || this.browserPidSource === 'cdp') return
+    try {
+      const path = join(dir, PROFILE_OWNER)
+      const owner = JSON.parse(await readFile(path, 'utf8'))
+      if (owner.browserPidSource === 'cdp') return
+      owner.browserPid = null
+      owner.browserPidSource = 'unknown'
+      await writeFile(path, JSON.stringify(owner))
+    } catch {}
   }
 
   /** Remove only the captured profile, never a replacement from a newer launch. */

@@ -246,7 +246,7 @@ const killTree = async pilot => {
 {
   try {
     const stale = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
-    await writeFile(join(stale, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646 }))
+    await writeFile(join(stale, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646, browserPidSource: 'cdp' }))
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
     await utimes(stale, old, old)
     await gcStaleProfiles()
