@@ -1,5 +1,5 @@
 /**
- * dsh-pilot host smoke test: real headless Edge end-to-end, v0.2.
+ * dsh-pilot browser smoke test: real Edge/Chrome against local HTTP fixtures.
  * Run: node tests/smoke.mjs
  */
 import { Pilot, PilotPool, gcStaleProfiles } from '../lib/index.js'
@@ -19,6 +19,7 @@ const check = (label, condition, extra = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${extra ? ` — ${extra}` : ''}`)
 }
 
+const artifacts = await mkdtemp(join(tmpdir(), 'pilot-smoke-artifacts-'))
 const pilot = new Pilot()
 let fixtureServer = null
 let fixtureBase = ''
@@ -26,12 +27,12 @@ let formServer = null
 let formBase = ''
 let uploadFixture = null
 try {
-  // Text and element assertions run against a local fixture. A public page's
-  // wording, language and availability are not ours to depend on: example.com
-  // replaced its copy in October 2026 and every text assertion broke at once.
-  fixtureServer = createServer((_req, res) => {
+  // Navigation, history and browser isolation are real; the website is local
+  // so public wording, DNS, translation, firewalls and outages cannot flake CI.
+  fixtureServer = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-    res.end('<!doctype html><title>Pilot fixture</title><h1>Pilot fixture</h1><p id="body-text">pilot fixture body text</p><a href="/second">second page</a>')
+    const title = req.url === '/second' ? 'Pilot second' : 'Pilot fixture'
+    res.end('<!doctype html><title>' + title + '</title><h1>' + title + '</h1><p id="body-text">pilot fixture body text</p><a href="/second">second page</a>')
   })
   fixtureServer.listen(0, '127.0.0.1')
   await once(fixtureServer, 'listening')
@@ -52,24 +53,18 @@ try {
   const timedOut = await pilot.waitFor({ text: 'this text is not on the fixture page', timeoutMs: 100 })
   check('waitFor: reports a timeout', timedOut.ok === false && /timed out/.test(timedOut.error), JSON.stringify(timedOut))
 
-  // Real-site navigation semantics (click, back, reload, selector matching) still
-  // run against a public page; only its wording is off limits.
-  const snapshot = await pilot.navigate('https://example.com')
-  check('navigate: external page loads', pilot.status === 'ready' && /example\.com/.test(snapshot.url), snapshot.url)
-
-  const learnMore = snapshot.elements.find(el => el.href.includes('iana.org'))
+  const learnMore = fixtureSnap.elements.find(el => el.href === fixtureBase + '/second')
   check('elements: href captured', learnMore !== undefined)
-
   const clicked = await pilot.click(learnMore.ref)
   check('click by ref: ok', clicked.ok === true && clicked.ref === learnMore.ref, JSON.stringify(clicked).slice(0, 120))
-  check('click: waits for navigation', /iana\.org/.test(clicked.url), clicked.url)
-  check('click: title settled after load', typeof clicked.title === 'string' && clicked.title.length > 0, clicked.title)
+  check('click: waits for navigation', clicked.url === fixtureBase + '/second', clicked.url)
+  check('click: title settled after load', clicked.title === 'Pilot second', clicked.title)
 
   const snapAfter = await pilot.snapshot()
   check('snapshot: urlChanged after click', snapAfter.changed !== null && snapAfter.changed.urlChanged === true, JSON.stringify(snapAfter.changed).slice(0, 160))
 
   const wentBack = await pilot.back()
-  check('back: returns to previous page', /example\.com/.test(wentBack.url), wentBack.url)
+  check('back: returns to previous page', wentBack.url === fixtureBase + '/', wentBack.url)
 
   const reloaded = await pilot.reload()
   check('reload: keeps url', reloaded.url === wentBack.url, reloaded.url)
@@ -77,7 +72,7 @@ try {
   const waited = await pilot.wait(150)
   check('wait: ok', waited.ok === true && waited.waited === 150, JSON.stringify(waited))
 
-  const asserted = await pilot.assert({ selector: 'a[href*="iana.org"]', urlIncludes: 'example.com' })
+  const asserted = await pilot.assert({ selector: 'a[href="/second"]', urlIncludes: fixtureBase })
   check('assert: matches selector and url', asserted.ok === true && asserted.selectorMatched && asserted.urlMatched, JSON.stringify(asserted))
 
 
@@ -114,7 +109,7 @@ try {
   const unmatched = await pilot.fill([{ label: 'No such field', value: 'x' }])
   check('fill: unmatched label is explicit', unmatched.ok === false && unmatched.failed.length === 1, JSON.stringify(unmatched))
 
-  uploadFixture = join(tmpdir(), `dsh-pilot-upload-${process.pid}.txt`)
+  uploadFixture = join(artifacts, `dsh-pilot-upload-${process.pid}.txt`)
   await writeFile(uploadFixture, 'pilot upload fixture')
   const formSnapshot = await pilot.snapshot()
   const fileInput = formSnapshot.elements.find(element => element.type === 'file')
@@ -139,18 +134,17 @@ try {
 
   // screenshot into a nested, non-existent directory — mkdir -p regression
   const { saveScreenshot } = await import('../lib/index.js')
-  const nested = await saveScreenshot(pilot, `${tmpdir()}/dsh-pilot-nested/a/b/shot.png`)
+  const nested = await saveScreenshot(pilot, join(artifacts, 'nested/a/b/shot.png'))
   check('screenshot: creates parent dirs', nested.ok === true && nested.bytes > 1000, nested.path)
 
   // download through the page's own fetch (session cookies apply)
-  const dl = await pilot.download(`${formBase}/download`, `${tmpdir()}/dsh-pilot-dl-test.txt`)
+  const dl = await pilot.download(`${formBase}/download`, join(artifacts, 'download.txt'))
   check('download: saves file with bytes', dl.ok === true && dl.bytes > 500, JSON.stringify(dl))
 } catch (error) {
   failed++
   console.error('FATAL', error)
 } finally {
   await pilot.dispose()
-  if (fixtureServer !== null) await new Promise(resolve => fixtureServer.close(resolve))
   if (formServer !== null) await new Promise(resolve => formServer.close(resolve))
   if (uploadFixture !== null) await rm(uploadFixture, { force: true })
 }
@@ -161,10 +155,13 @@ try {
   const a = pool.for('session-a')
   const b = pool.for('session-b')
   check('pool: distinct pilots per session', a !== b)
-  await a.navigate('https://example.com')
-  await b.navigate('https://en.wikipedia.org/wiki/DeepSeek')
-  check('pool: a independent', a.url.includes('example.com'), a.url)
-  check('pool: b independent', b.url.includes('DeepSeek'), b.url)
+  await Promise.all([a.navigate(fixtureBase + '/session-a'), b.navigate(fixtureBase + '/session-b')])
+  check('pool: a independent under simultaneous launch', a.url === fixtureBase + '/session-a', a.url)
+  check('pool: b independent under simultaneous launch', b.url === fixtureBase + '/session-b', b.url)
+  check('pool: distinct profiles', a.profileDir !== b.profileDir)
+  await a.evalJs('document.cookie = "pilotIsolation=session-a; path=/"')
+  const cookies = await b.evalJs('document.cookie')
+  check('pool: cookies do not cross session profiles', cookies.ok && !cookies.value.includes('pilotIsolation'))
   check('pool: distinct ports', a.port !== b.port, `${a.port} vs ${b.port}`)
   check('pool: primary tracks last use', pool.panelPilot() === b)
   check('pool: can pin cockpit to a session', pool.selectPanelSession('session-a') === true && pool.panelPilot() === a)
@@ -201,7 +198,7 @@ const killTree = async pilot => {
 {
   const solo = new Pilot()
   try {
-    await solo.navigate('https://example.com')
+    await solo.navigate(fixtureBase + '/')
     const dir = solo.profileDir
     check('profile: created under the temp dir', typeof dir === 'string' && dir.includes('dsh-pilot-'), String(dir))
     await solo.dispose()
@@ -218,7 +215,7 @@ const killTree = async pilot => {
 {
   const crashed = new Pilot()
   try {
-    await crashed.navigate('https://example.com')
+    await crashed.navigate(fixtureBase + '/')
     const dir = crashed.profileDir
     await killTree(crashed)
     check('profile: reclaimed after an unexpected browser exit', await waitForGone(dir, 10000), String(dir))
@@ -231,31 +228,29 @@ const killTree = async pilot => {
 }
 
 {
-  const blockers = [createNetServer(), createNetServer()]
+  const blocker = createNetServer()
   try {
-    let port = 9340
-    for (const blocker of blockers) {
-      blocker.listen(port++, '127.0.0.1')
-      await once(blocker, 'listening')
-    }
-    const picked = await new Pilot().pickPort(9340)
-    check('port: occupied debug ports are skipped', picked >= 9342, `${picked} with 9340-9341 blocked`)
+    blocker.listen(0, '127.0.0.1')
+    await once(blocker, 'listening')
+    const occupied = blocker.address().port
+    const picked = await new Pilot().pickPort(occupied)
+    check('port: occupied ports are skipped by the compatibility helper', picked !== occupied, picked + ' vs ' + occupied)
   } catch (error) {
     failed++
     console.error('FATAL port pick', error)
   } finally {
-    for (const blocker of blockers) blocker.close()
+    await new Promise(resolve => blocker.close(resolve))
   }
 }
 
 {
   try {
     const stale = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
-    await writeFile(join(stale, 'Default'), 'chromium profile leftover')
+    await writeFile(join(stale, '.dsh-pilot-owner.json'), JSON.stringify({ version: 1, ownerPid: 2147483647, browserPid: 2147483646 }))
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
     await utimes(stale, old, old)
     await gcStaleProfiles()
-    check('sweep: reclaims a stale profile', !existsSync(stale), String(stale))
+    check('sweep: reclaims a marked stale profile whose owners are dead', !existsSync(stale), String(stale))
 
     const fresh = await mkdtemp(join(tmpdir(), 'dsh-pilot-'))
     await gcStaleProfiles()
@@ -305,6 +300,9 @@ const killTree = async pilot => {
     else process.env.DSH_PILOT_HEADED = restore
   }
 }
+
+if (fixtureServer !== null) await new Promise(resolve => fixtureServer.close(resolve))
+await rm(artifacts, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
 
 console.log(`\n${failed === 0 ? 'ALL PASS' : `${failed} FAILURES`}`)
 process.exit(failed === 0 ? 0 : 1)

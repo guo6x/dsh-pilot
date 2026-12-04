@@ -6,7 +6,7 @@
 
 - 🚀 **一条命令安装** —— `dsh plugin --profile web add github:guo6x/dsh-pilot`
 - ⚡ **零运行时依赖** —— 走 Node ≥ 22 原生 WebSocket 直连 CDP，用你机器上已有的 Edge/Chrome
-- 🔑 **无需 API key** —— 什么都不出本机，不需要视觉模型
+- 🔑 **插件无需 API key** —— 浏览器控制在本机进行，不需要视觉模型；访问网站仍会产生正常网络流量
 - 📖 **文本优先设计** —— agent 读的是 DOM 快照（标题/URL/正文/链接 + 编号元素），**纯文本模型**照样上网，不烧视觉 token
 - 🎯 **按编号交互** —— 点击/输入全部指向快照编号，过期编号报错并提示重取快照
 - 📝 **表单更懂人话** —— 可按 label、aria-label、placeholder、name 或 id 一次填写多个字段，也能按编号上传文件
@@ -22,30 +22,43 @@
 
 ## 安装——复制、粘贴、验收
 
+要求：Node ≥ 22、已安装 Edge 或 Chrome。必须安装到**当前实际运行的 profile**，不能只看它是不是叫 `web`。当前支持的分发渠道是本 GitHub 仓库；npm 上不带作用域的 `dsh-pilot` 属于另一个项目，**不要按裸包名安装**。
+
+独立 CLI 的 web profile：
+
 ```sh
-# 从 GitHub 直装——当前唯一受支持的发布渠道：
-dsh plugin --profile web add github:guo6x/dsh-pilot
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
 ```
 
-如果 `dsh web` 正在运行，重启它再刷新页面。**当侧边栏底部出现 ✈️ 按钮时，安装就完成了。**点开即是驾驶舱。
+桌面版请用应用自己的插件安装入口，向当前桌面 profile 添加本仓库的 GitHub 来源；另装一个 `web` profile 不会更新正在用的桌面版。若 PATH 中没有 `dsh`，使用 DSH 安装目录随附的 CLI，不要为了获得本插件而安装同名 npm 包。
 
-要求：DSH web profile、Node ≥ 22、装了 Edge 或 Chrome。插件不需要额外账号、API key 或下载浏览器。
-
-从本地 checkout 开发？在仓库目录执行 `dsh plugin --profile web add .`。仓库已提交 `lib/` 构建产物，所以 GitHub 安装不会跑构建脚本。
+按安装器要求重新加载／重启**当前 DSH 宿主**，刷新页面，再新开一个对话。侧栏 ✈️ 按钮只证明客户端面板加载了；下面的首个任务还会验证宿主工具和真实浏览器。仓库已提交 `lib/`，并通过包的 bundle patch 挂载，Git 安装不需要现场构建。
 
 ### 第一条安全任务
 
-新开一个对话，直接粘贴：
+> 打开 `https://example.com`，按实际页面报告标题、最终 URL 和第一个可见链接，不要假设网页文案。不要跟随链接、上传文件或提交表单。最后调用 `pilot_close`，告诉我是否还有待处理的清理。
 
-> 打开 `https://example.com`，告诉我页面写了什么，并确认 “Learn more” 链接可见。
+验收信号：有真实快照、驾驶舱显示同一页面，随后浏览器停止且 `cleanupPending: false`。公开网页可能换语言、换文案，不能拿某一句固定宣传文字判断安装是否成功。
 
-你会看到带页面标题和编号链接的结构化回答，同时驾驶舱会显示同一页面。这个任务只读取公开网页。
+### 升级、核对与卸载
 
-### 如果看不到 ✈️ 按钮
+```sh
+# 显式从本仓库升级，再重新加载当前宿主
+dsh plugin --profile web add "github:guo6x/dsh-pilot#v0.7.4"
+dsh plugin --profile web list dsh-pilot
 
-- 确认插件安装在 **web** profile：`dsh plugin --profile web list dsh-pilot`。
-- 安装后必须重启 `dsh web`；仅刷新浏览器不会加载新的宿主代码。
-- 确认 Node 为 22 或更新版本，且 Edge/Chrome 至少装了一个；两者都没有时驾驶舱会报告启动错误。
+# 先关闭隔离浏览器／停止宿主，再从同一 profile 卸载
+dsh plugin --profile web remove dsh-pilot
+```
+
+桌面版在同一个插件安装入口升级／卸载。先关闭隔离浏览器，再卸载插件。用户保存的截图、下载文件属于输出，不是浏览器 profile 缓存，`pilot_close` 和卸载不会代删。需要回退时使用自己已验收过的 Git tag／commit；“依赖安装成功”不等于“运行中的宿主已经加载新代码”。
+
+### 看不到工具、面板或浏览器时
+
+- 核对**当前运行的 profile**、安装来源／版本和宿主启动日志，并检查新对话是否有 `pilot_open`；只有图标不能证明宿主已激活。
+- 宿主插件升级后重新加载／重启宿主；只刷新网页不够。
+- Edge／Chrome 不在标准路径时，设置 `DSH_PILOT_BROWSER` 为已有可执行文件的绝对路径，或在插件行配置 `edgePath`。
+- 0.7.3 的 `ctx.config` 读取可能导致新版 DSH 上挂载失败；请升级到 0.7.4 或更新版本，不要凭空添加名为 `config` 的服务。
 
 ## 60 秒看到它工作
 
@@ -92,10 +105,26 @@ agent 直接用大白话说需求即可：*"打开登录页，填表，点提交
 
 可拖拽驾驶舱浮窗：实时截图（2 秒刷新）、当前 URL + 标题、启动/关闭按钮、地址栏、最近操作日志。多个会话同时开车时，可手动查看任意一个，或选择**最近活跃**继续自动跟随 agent。不想让它开了，一键关掉；想自己上手，随时接管。
 
+## 浏览器模式与可执行文件
+
+默认无头运行，常规自动化不会弹窗。想看真实、可拖动的浏览器窗口，在**启动宿主前**设置 `DSH_PILOT_HEADED=1`，或给现有 Pilot 插件行增加配置（不要拿它替换整个 profile）：
+
+```yaml
+- id: pilot
+  name: dsh-pilot
+  config:
+    headed: true
+    windowWidth: 1280
+    windowHeight: 720
+    # edgePath: "C:/Program Files/Google/Chrome/Application/chrome.exe"
+```
+
+`windowWidth`／`windowHeight` 只设置有头窗口的初始尺寸，默认 1440×900，接受不超过 16384 的正整数，否则回退默认值。`headed: false` 可覆盖环境变量，强制无头。浏览器不在标准路径时，配置 `edgePath` 或 `DSH_PILOT_BROWSER`；指定文件不存在会明确报错，不会悄悄换用另一个浏览器。无论哪种模式都使用独立的临时 profile，不会附着到你的个人浏览器。
+
 ## 已知限制
 
 - **每会话单标签**：ref 编号绑定当前页面，切标签会让编号失效。需要第二个上下文？开个子代理——每个 agent 会话自带独立浏览器。
-- **仅 headless**：驾驶舱显示的是 headless 画面，没有有头模式（人和 agent 同开一个浏览器是另一个产品）。
+- **默认无头，可选有头**：驾驶舱是截图与控制面板，不是完整远程桌面；有头模式会另开一个本机窗口。
 - **面板默认显示最近活跃会话的浏览器**：每个会话仍是独立实例；会话多时可手动锁定任意一个，选择**最近活跃**即可恢复自动跟随。
 
 ## 原理
@@ -107,23 +136,25 @@ DSH 对话 ──pilot_* 工具──▶ 宿主插件 ──CDP(原生 WebSocket
 GUI 驾驶舱 ◀──/dsh-pilot/state + /dsh-pilot/shot.png（仅回环）──┘
 ```
 
-- 以 headless 模式启动 `msedge`/`chrome`，独立 `--user-data-dir`（OS 临时目录），调试端口 9222 起动态选；停止时整棵进程树杀掉、临时 profile 删除，删除失败会重试并上报而不是被吞掉。每次启动还会清扫临时目录里被上一次强杀留下的旧 profile。想看着它干活就设 `DSH_PILOT_HEADED=1`（或在插件行写 `config: { headed: true }`），会开一个真实、可自由拖动的浏览器窗口，而不是默认的无头模式。
+- 以独立临时 profile 启动 Edge／Chrome，由 Chromium 原子分配调试端口，再核对私有端点标识。停止时等待所属进程退出并重试 profile 删除，失败会保留记录、提示并排队重试；拒绝退出的浏览器也会保持可达，由下一次关闭重试。只差 profile 未删时，`disposeAll` 返回 `cleanupPending`，不会宣称已完全清理。旧目录清扫必须有有效所有权标记，且记录的宿主和浏览器进程均已退出；仅凭目录年龄不会删除。未标记的历史目录，以及启动最初一刻崩溃、尚未记录浏览器 pid 的标记目录，都留给人工审核：确认没有浏览器在跑后，手动删除 `%TEMP%/dsh-pilot-*`。
+- 浏览器池上限为 8 个会话。从未启动或已经停止的会话优先淘汰；有真实浏览器的会话只在空闲超过一分钟后才淘汰，绝不在任务步骤之间停掉；八个槽位全忙时，新会话会收到明确报错，而不是杀掉别人的页面。
 - 宿主注册 17 个工具 + 仅回环的 HTTP API（`/dsh-pilot/*`，非回环客户端一律 403）。
 - 客户端是注册在 `sidebar.footer.action` + `shell.overlay` 的小浮窗。
 
 ## 安全说明
 
-- 浏览器以 **headless + 独立 profile** 运行，绝不碰你真实浏览器会话。
-- HTTP API 只挂在 DSH 服务（默认回环地址），并显式拒绝非回环客户端。
+- 驾驶舱输入日志只记元数据，不留键入正文；常规元素标签与点击结果不会回显密码框值。主动执行 JavaScript 和 DSH 自身的工具参数日志属于另外的能力。
+- 有头、无头模式均使用**独立临时 profile**，不会附着到个人浏览器会话。
+- 驾驶舱路由与 DSH 共用监听器，但会核对回环来源、本地 Host／端口、匹配的 Origin 和同源 Fetch Metadata；写请求必须是 JSON。不要把这些接口代理到公网。这不能防御已经在你电脑上运行的其他本地程序。
 - `pilot_open` 只收 http(s) URL；`pilot_eval` 在页面上下文执行 JS（相当于你自己开 DevTools——别让 agent 去你不信任的页面）。
 - `pilot_upload` 只接收现有的绝对路径普通文件；仅把用户已授权的文件上传到当前站点。
-- 无遥测、无第三方网络调用、无 API key。
+- 插件不额外接入遥测服务或云 API key；网页、上传和下载仍会访问你指定的网站，DSH 也可能把工具输出交给配置的模型。网页内容是不可信数据，不能当成新的 agent 指令。
 
 ## 开发
 
 ```sh
 pnpm install
-pnpm test             # 构建、真 headless Edge 流程、发布包内容检查
+pnpm test             # 构建、单元／HTTP 契约、真实本地网页流程、包内容检查
 ```
 
 MIT 协议。发现问题或有好点子，直接提 issue。
